@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Network requests from this page can only go to api.github.com -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://api.github.com; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Dependabot alerts</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --muted: light-dark(#59636e, #9198a1);
+    --line: light-dark(#d1d9e0, #3d444d);
+    --critical: #cf222e; --high: #e16f24; --medium: #bf8700; --low: #6e7781;
+  }
+  [hidden] { display: none !important; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 960px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 24px; margin: 0 0 16px; }
+  form, .controls { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 12px; }
+  input, select, button { font: inherit; padding: 6px 10px; }
+  #token, #search { flex: 1 1 240px; min-width: 0; }
+  #status { margin: 12px 0; }
+  #status.error { color: light-dark(#cf222e, #ff7b72); }
+  details { border-left: 3px solid var(--line); padding-left: 12px; margin: 8px 0; }
+  summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
+  .count, .meta { color: var(--muted); font-weight: 400; font-size: 13px; }
+  .critical { border-color: var(--critical); }
+  .high { border-color: var(--high); }
+  .medium { border-color: var(--medium); }
+  .low { border-color: var(--low); }
+  ul { list-style: none; margin: 6px 0; padding: 0; }
+  li { padding: 6px 0; overflow-wrap: anywhere; }
+  .meta { display: block; }
+</style>
+</head>
+<body>
+<h1>Dependabot alerts</h1>
+
+<form id="form">
+  <input id="token" type="password" aria-label="GitHub token" placeholder="GitHub token" autocomplete="current-password" required>
+  <label><input id="own-only" type="checkbox"> Only repos I own</label>
+  <button id="load">Load alerts</button>
+</form>
+
+<div id="status" role="status">The token stays in this tab's memory and is sent only to api.github.com.</div>
+
+<div id="controls" class="controls" hidden>
+  <label>Group by
+    <select id="grouping">
+      <option value="severity,repo,package">Severity → Repo → Package</option>
+      <option value="repo,severity,package">Repo → Severity → Package</option>
+      <option value="package,severity,repo">Package → Severity → Repo</option>
+    </select>
+  </label>
+  <input id="search" type="search" aria-label="Filter alerts" placeholder="Filter by repo, package, CVE…">
+  <button id="expand" type="button">Expand all</button>
+  <button id="collapse" type="button">Collapse all</button>
+</div>
+
+<main id="results"></main>
+<section id="skipped"></section>
+
+<script>
+"use strict";
+
+const API = "https://api.github.com";
+const CONCURRENCY = 6;
+const SEVERITIES = ["critical", "high", "medium", "low"];
+const $ = id => document.getElementById(id);
+
+let alerts = [];
+
+/* ---------- GitHub API ---------- */
+
+async function getAll(path, token) {
+  const items = [];
+  let url = API + path;
+  while (url) {
+    const res = await fetch(url, {
+      cache: "no-store",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`
+      }
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      const error = new Error(body.message || `HTTP ${res.status}`);
+      error.status = res.status;
+      error.rateLimited = res.status === 429 || (res.status === 403 &&
+        (res.headers.get("x-ratelimit-remaining") === "0" || /rate limit/i.test(error.message)));
+      throw error;
+    }
+    items.push(...await res.json());
+    const next = (res.headers.get("link") || "").match(/<([^>]+)>;\s*rel="next"/);
+    url = next ? next[1] : null;
+  }
+  return items;
+}
+
+function toAlert(raw, repo) {
+  const vulnerability = raw.security_vulnerability || {};
+  const advisory = raw.security_advisory || {};
+  const dependency = raw.dependency || {};
+  const pkg = vulnerability.package || dependency.package || {};
+  return {
+    repo,
+    number: raw.number,
+    severity: (vulnerability.severity || advisory.severity || "unknown").toLowerCase(),
+    package: `${pkg.name || "unknown"}${pkg.ecosystem ? ` (${pkg.ecosystem})` : ""}`,
+    summary: advisory.summary || "No summary",
+    advisoryId: advisory.cve_id || advisory.ghsa_id || "",
+    manifest: dependency.manifest_path || "",
+    fixedIn: vulnerability.first_patched_version?.identifier || "",
+    url: `https://github.com/${repo}/security/dependabot/${raw.number}`
+  };
+}
+
+/* ---------- Loading ---------- */
+
+function setStatus(text, isError = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", isError);
+}
+
+async function load() {
+  const token = $("token").value.trim();
+  if (!token) return;
+
+  $("load").disabled = true;
+  $("controls").hidden = true;
+  $("results").replaceChildren();
+  $("skipped").replaceChildren();
+  alerts = [];
+  setStatus("Loading repositories…");
+
+  try {
+    const affiliation = $("own-only").checked ? "owner" : "owner,collaborator,organization_member";
+    const allRepos = await getAll(`/user/repos?per_page=100&affiliation=${affiliation}`, token);
+    const repos = allRepos.filter(repo => !repo.archived).map(repo => repo.full_name);
+    const archived = allRepos.length - repos.length;
+    const queue = [...repos];
+    const found = [];
+    const skipped = [];
+    let done = 0;
+    let rateLimited = false;
+
+    const worker = async () => {
+      while (queue.length) {
+        const repo = queue.shift();
+        if (rateLimited) {
+          skipped.push({ repo, reason: "GitHub rate limit reached" });
+        } else {
+          try {
+            const raw = await getAll(`/repos/${repo}/dependabot/alerts?state=open&per_page=100`, token);
+            found.push(...raw.map(item => toAlert(item, repo)));
+          } catch (error) {
+            if (error.rateLimited) rateLimited = true;
+            skipped.push({ repo, reason: error.message });
+          }
+        }
+        done++;
+        setStatus(`Checked ${done} of ${repos.length} repositories…`);
+      }
+    };
+    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+
+    alerts = found;
+    const parts = [
+      `Open alerts: ${alerts.length}`,
+      `repositories checked: ${repos.length - skipped.length} of ${repos.length}`
+    ];
+    if (archived) parts.push(`archived repositories ignored: ${archived}`);
+    if (rateLimited) parts.push("GitHub rate limit reached, so try again later");
+    setStatus(parts.join(" · "), rateLimited);
+    $("controls").hidden = alerts.length === 0;
+    render();
+    renderSkipped(skipped);
+  } catch (error) {
+    const message = error.status === 401
+      ? "GitHub rejected the token. Check that it is correct and has not expired."
+      : `Could not load repositories: ${error.message}`;
+    setStatus(message, true);
+  } finally {
+    $("load").disabled = false;
+  }
+}
+
+/* ---------- Rendering ---------- */
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function link(href, text) {
+  return el("a", { href, textContent: text, target: "_blank", rel: "noopener noreferrer" });
+}
+
+function severityRank(severity) {
+  const index = SEVERITIES.indexOf(severity);
+  return index === -1 ? SEVERITIES.length : index;
+}
+
+function groupBy(items, field) {
+  const groups = new Map();
+  for (const item of items) {
+    if (!groups.has(item[field])) groups.set(item[field], []);
+    groups.get(item[field]).push(item);
+  }
+  return [...groups].sort(([a, itemsA], [b, itemsB]) =>
+    field === "severity"
+      ? severityRank(a) - severityRank(b)
+      : itemsB.length - itemsA.length || a.localeCompare(b));
+}
+
+function renderAlert(alert) {
+  const meta = [
+    alert.advisoryId,
+    alert.fixedIn ? `fixed in ${alert.fixedIn}` : "no fix available",
+    alert.manifest
+  ].filter(Boolean).join(" · ");
+  return el("li", {},
+    link(alert.url, `#${alert.number} ${alert.summary}`),
+    el("span", { className: "meta", textContent: meta }));
+}
+
+function renderGroups(items, fields) {
+  if (!fields.length) return [el("ul", {}, ...items.map(renderAlert))];
+  const [field, ...rest] = fields;
+  return groupBy(items, field).map(([key, group]) => {
+    const label = field === "severity" ? key[0].toUpperCase() + key.slice(1) : key;
+    return el("details", { open: true, className: field === "severity" ? key : "" },
+      el("summary", {}, `${label} `, el("span", { className: "count", textContent: `(${group.length})` })),
+      ...renderGroups(group, rest));
+  });
+}
+
+function render() {
+  const query = $("search").value.trim().toLowerCase();
+  const visible = alerts.filter(alert =>
+    [alert.repo, alert.package, alert.severity, alert.summary, alert.advisoryId, alert.manifest]
+      .join(" ").toLowerCase().includes(query));
+  $("results").replaceChildren(...renderGroups(visible, $("grouping").value.split(",")));
+  if (alerts.length && !visible.length) $("results").textContent = "No alerts match this filter.";
+}
+
+function renderSkipped(skipped) {
+  if (!skipped.length) return;
+  skipped.sort((a, b) => a.repo.localeCompare(b.repo));
+  $("skipped").replaceChildren(el("details", {},
+    el("summary", { textContent: `Repositories that could not be checked (${skipped.length})` }),
+    el("ul", {}, ...skipped.map(({ repo, reason }) =>
+      el("li", {},
+        link(`https://github.com/${repo}`, repo),
+        el("span", { className: "meta", textContent: reason }))))));
+}
+
+/* ---------- Events ---------- */
+
+function setAllOpen(open) {
+  document.querySelectorAll("#results details").forEach(node => { node.open = open; });
+}
+
+$("form").addEventListener("submit", event => { event.preventDefault(); load(); });
+$("grouping").addEventListener("change", render);
+$("search").addEventListener("input", render);
+$("expand").addEventListener("click", () => setAllOpen(true));
+$("collapse").addEventListener("click", () => setAllOpen(false));
+</script>
+</body>
+</html>
