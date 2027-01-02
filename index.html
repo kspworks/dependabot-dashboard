@@ -56,6 +56,7 @@
   <input id="search" type="search" aria-label="Filter alerts" placeholder="Filter by repo, package, CVE…">
   <button id="expand" type="button">Expand all</button>
   <button id="collapse" type="button">Collapse all</button>
+  <button id="export" type="button">Export all as JSON</button>
 </div>
 
 <main id="results"></main>
@@ -258,6 +259,17 @@ function renderSkipped(skipped) {
         el("span", { className: "meta", textContent: reason }))))));
 }
 
+/* ---------- Export ---------- */
+
+// Exports every fetched alert, regardless of the current filter.
+function exportJson() {
+  const blob = new Blob([JSON.stringify(alerts, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const date = new Date().toISOString().slice(0, 10);
+  el("a", { href: url, download: `dependabot-alerts-${date}.json` }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 /* ---------- Events ---------- */
 
 function setAllOpen(open) {
@@ -269,6 +281,7 @@ $("grouping").addEventListener("change", render);
 $("search").addEventListener("input", render);
 $("expand").addEventListener("click", () => setAllOpen(true));
 $("collapse").addEventListener("click", () => setAllOpen(false));
+$("export").addEventListener("click", exportJson);
 </script>
 </body>
 </html>
